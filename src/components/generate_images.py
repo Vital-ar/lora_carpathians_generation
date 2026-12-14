@@ -40,7 +40,8 @@ class GenerateImagesComponent:
         if cfg.lora_path is not None:
             if not cfg.lora_path.exists():
                 raise FileNotFoundError(f"LoRA folder not found: {cfg.lora_path}")
-            pipe.load_lora_weights(str(cfg.lora_path))
+            pipe.load_lora_weights(str(cfg.lora_path), adapter_name="carpathians")
+            pipe.set_adapters(["carpathians"], adapter_weights=[cfg.lora_scale])
             logger.logging.info("Loaded LoRA from %s (scale %.2f)", cfg.lora_path, cfg.lora_scale)
         return pipe.to(self.device)
 
@@ -53,10 +54,6 @@ class GenerateImagesComponent:
         pipe = self.pipe or self._build_pipe()
         pipe.set_progress_bar_config(disable=True)
         cfg.output_dir.mkdir(parents=True, exist_ok=True)
-
-        kwargs = {}
-        if cfg.lora_path is not None and cfg.lora_scale != 1.0:
-            kwargs["cross_attention_kwargs"] = {"scale": cfg.lora_scale}
 
         manifest: List[dict] = []
         total = len(prompts) * len(seeds)
@@ -74,7 +71,7 @@ class GenerateImagesComponent:
                         num_inference_steps=settings["num_inference_steps"],
                         guidance_scale=settings["guidance_scale"],
                         height=settings["height"], width=settings["width"],
-                        generator=generator, **kwargs,
+                        generator=generator,
                     ).images[0]
                     image.save(file)
                 done += 1

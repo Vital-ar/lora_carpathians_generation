@@ -58,11 +58,13 @@ class LoraTrainer:
             self.unet = self.models["unet"]
             self.noise_scheduler = self.models["noise_scheduler"]
 
-        # freeze everything, then add trainable LoRA adapters to the UNet attention layers
+        # freeze everything, then add trainable LoRA adapters to UNet (and optionally CLIP text encoder)
         for m in (self.vae, self.text_encoder, self.unet):
             m.requires_grad_(False)
         self.vae.to(self.device, dtype=self.weight_dtype).eval()
-        self.text_encoder.to(self.device, dtype=self.weight_dtype).eval()
+        self.text_encoder.to(self.device, dtype=self.weight_dtype)
+        if not cfg.train_text_encoder:
+            self.text_encoder.eval()
         self.unet.to(self.device, dtype=self.weight_dtype)
 
         self.unet.add_adapter(LoraConfig(
@@ -78,14 +80,45 @@ class LoraTrainer:
         if cfg.gradient_checkpointing:
             self.unet.enable_gradient_checkpointing()
 
-        self.params: List[torch.nn.Parameter] = [p for p in self.unet.parameters() if p.requires_grad]
-        n_train = sum(p.numel() for p in self.params)
-        n_total = sum(p.numel() for p in self.unet.parameters())
-        logger.logging.info("Trainable LoRA parameters: %d (%.3f%% of the UNet)", n_train, 100 * n_train / n_total)
+        self.unet_params: List[torch.nn.Parameter] = [p for p in self.unet.parameters() if p.requires_grad]
+        n_unet_train = sum(p.numel() for p in self.unet_params)
+        n_unet_total = sum(p.numel() for p in self.unet.parameters())
+        logger.logging.info("Trainable UNet LoRA parameters: %d (%.3f%% of the UNet)", n_unet_train, 100 * n_unet_train / n_unet_total)
+
+        self.text_encoder_params: List[torch.nn.Parameter] = []
+        if cfg.train_text_encoder:
+            self.text_encoder.add_adapter(LoraConfig(
+                r=cfg.text_encoder_rank,
+                lora_alpha=cfg.text_encoder_alpha,
+                lora_dropout=cfg.lora_dropout,
+                init_lora_weights="gaussian",
+                target_modules=cfg.text_encoder_target_modules,
+            ))
+            for p in self.text_encoder.parameters():
+                if p.requires_grad:
+                    p.data = p.data.float()
+            if cfg.gradient_checkpointing and hasattr(self.text_encoder, "gradient_checkpointing_enable"):
+                self.text_encoder.gradient_checkpointing_enable()
+                if hasattr(self.text_encoder, "enable_input_require_grads"):
+                    self.text_encoder.enable_input_require_grads()
+            self.text_encoder_params = [p for p in self.text_encoder.parameters() if p.requires_grad]
+            n_te_train = sum(p.numel() for p in self.text_encoder_params)
+            n_te_total = sum(p.numel() for p in self.text_encoder.parameters())
+            logger.logging.info("Trainable Text Encoder LoRA parameters: %d (%.3f%% of the Text Encoder)", n_te_train, 100 * n_te_train / n_te_total)
+
+        self.params: List[torch.nn.Parameter] = self.unet_params + self.text_encoder_params
 
     def _prepare_data(self) -> None:
         cfg = self.cfg
-        ds = CaptionImageDataset(cfg.train_dir, self.tokenizer, cfg.resolution, cfg.horizontal_flip_prob)
+        ds = CaptionImageDataset(
+            cfg.train_dir,
+            self.tokenizer,
+            cfg.resolution,
+            cfg.horizontal_flip_prob,
+            caption_dropout_prob=cfg.caption_dropout_prob,
+            random_crop_scale=cfg.random_crop_scale,
+            color_jitter=cfg.color_jitter,
+        )
         self.loader = DataLoader(
             ds, batch_size=cfg.batch_size, shuffle=True, num_workers=cfg.num_workers,
             drop_last=len(ds) >= cfg.batch_size, pin_memory=self.device.type == "cuda",
@@ -99,12 +132,19 @@ class LoraTrainer:
 
     # --------------------------------------------------------------- training
     def _loss(self, batch: Dict[str, torch.Tensor]) -> torch.Tensor:
+        cfg = self.cfg
         pixel_values = batch["pixel_values"].to(self.device, dtype=self.weight_dtype)
         input_ids = batch["input_ids"].to(self.device)
         with torch.no_grad():
             latents = self.vae.encode(pixel_values).latent_dist.sample() * self.vae.config.scaling_factor
-            text_embeds = self.text_encoder(input_ids)[0]
+            if not cfg.train_text_encoder:
+                text_embeds = self.text_encoder(input_ids)[0]
+
         noise = torch.randn_like(latents)
+        if cfg.noise_offset > 0:
+            noise = noise + cfg.noise_offset * torch.randn(
+                (latents.shape[0], latents.shape[1], 1, 1), device=latents.device, dtype=noise.dtype
+            )
         timesteps = torch.randint(
             0, self.noise_scheduler.config.num_train_timesteps, (latents.shape[0],), device=self.device
         ).long()
@@ -119,7 +159,23 @@ class LoraTrainer:
             raise ValueError(f"Unknown prediction type {prediction_type}")
 
         with torch.autocast(device_type=self.device.type, dtype=torch.float16, enabled=self.use_amp):
+            if cfg.train_text_encoder:
+                text_embeds = self.text_encoder(input_ids)[0]
             pred = self.unet(noisy_latents, timesteps, text_embeds).sample
+
+        if cfg.snr_gamma is not None and cfg.snr_gamma > 0:
+            alphas_cumprod = self.noise_scheduler.alphas_cumprod.to(device=timesteps.device, dtype=torch.float32)
+            alpha_t = alphas_cumprod[timesteps]
+            snr = alpha_t / (1.0 - alpha_t).clamp(min=1e-8)
+            gamma = torch.full_like(snr, float(cfg.snr_gamma))
+            weights = torch.minimum(snr, gamma)
+            if prediction_type == "epsilon":
+                weights = weights / snr.clamp(min=1e-8)
+            elif prediction_type == "v_prediction":
+                weights = weights / (snr + 1.0)
+            per_sample_loss = F.mse_loss(pred.float(), target.float(), reduction="none").mean(dim=(1, 2, 3))
+            return (per_sample_loss * weights).mean()
+
         return F.mse_loss(pred.float(), target.float())
 
     # ----------------------------------------------------- checkpoints / resume
@@ -129,13 +185,16 @@ class LoraTrainer:
         out = self.cfg.output_dir
         out.mkdir(parents=True, exist_ok=True)
         tmp = out / "state.pt.tmp"
-        torch.save({
+        payload = {
             "step": step,
             "lora": get_peft_model_state_dict(self.unet),
             "optimizer": self.optimizer.state_dict(),
             "lr_scheduler": self.lr_scheduler.state_dict(),
             "scaler": self.scaler.state_dict(),
-        }, tmp)
+        }
+        if self.cfg.train_text_encoder:
+            payload["text_encoder_lora"] = get_peft_model_state_dict(self.text_encoder)
+        torch.save(payload, tmp)
         os.replace(tmp, out / "state.pt")  # atomic: a crash never leaves a half-written file
         logger.logging.info("State saved at step %d", step)
 
@@ -147,6 +206,8 @@ class LoraTrainer:
             return 0
         state = torch.load(path, map_location=self.device)
         set_peft_model_state_dict(self.unet, state["lora"])
+        if self.cfg.train_text_encoder and "text_encoder_lora" in state:
+            set_peft_model_state_dict(self.text_encoder, state["text_encoder_lora"])
         self.optimizer.load_state_dict(state["optimizer"])
         self.lr_scheduler.load_state_dict(state["lr_scheduler"])
         self.scaler.load_state_dict(state["scaler"])
@@ -160,9 +221,15 @@ class LoraTrainer:
 
         folder = self.cfg.output_dir / name
         folder.mkdir(parents=True, exist_ok=True)
+        te_layers = (
+            convert_state_dict_to_diffusers(get_peft_model_state_dict(self.text_encoder))
+            if self.cfg.train_text_encoder
+            else None
+        )
         StableDiffusionPipeline.save_lora_weights(
             save_directory=str(folder),
             unet_lora_layers=convert_state_dict_to_diffusers(get_peft_model_state_dict(self.unet)),
+            text_encoder_lora_layers=te_layers,
             safe_serialization=True,
         )
         return folder
@@ -192,6 +259,8 @@ class LoraTrainer:
         folder = self.cfg.output_dir / "samples" / f"step_{step:05d}"
         folder.mkdir(parents=True, exist_ok=True)
         self.unet.eval()
+        if self.cfg.train_text_encoder:
+            self.text_encoder.eval()
         for p in self._sample_prompts():
             seed = s["seeds"][0]
             gen = torch.Generator(device=self.device.type).manual_seed(seed)
@@ -203,6 +272,8 @@ class LoraTrainer:
                 ).images[0]
             image.save(folder / f"prompt{p['id']:02d}_seed{seed}.png")
         self.unet.train()
+        if self.cfg.train_text_encoder:
+            self.text_encoder.train()
         del pipe
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
@@ -239,7 +310,10 @@ class LoraTrainer:
 
         self._prepare_models()
         self._prepare_data()
-        self.optimizer = torch.optim.AdamW(self.params, lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
+        param_groups = [{"params": self.unet_params, "lr": cfg.learning_rate}]
+        if self.text_encoder_params:
+            param_groups.append({"params": self.text_encoder_params, "lr": cfg.text_encoder_lr})
+        self.optimizer = torch.optim.AdamW(param_groups, lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
         self.lr_scheduler = get_scheduler(
             cfg.lr_scheduler, optimizer=self.optimizer,
             num_warmup_steps=cfg.lr_warmup_steps, num_training_steps=cfg.max_train_steps,
@@ -250,6 +324,8 @@ class LoraTrainer:
         self._start_mlflow()
 
         self.unet.train()
+        if cfg.train_text_encoder:
+            self.text_encoder.train()
         batches = self._batches()
         step = start_step
         last_sampled = -1
