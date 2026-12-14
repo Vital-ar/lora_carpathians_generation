@@ -54,6 +54,7 @@ class GenerateImagesComponent:
         pipe = self.pipe or self._build_pipe()
         pipe.set_progress_bar_config(disable=True)
         cfg.output_dir.mkdir(parents=True, exist_ok=True)
+        gen_device = pipe.device.type if hasattr(pipe, "device") else self.device.type
 
         manifest: List[dict] = []
         total = len(prompts) * len(seeds)
@@ -64,7 +65,7 @@ class GenerateImagesComponent:
             for seed in seeds:
                 file = folder / f"prompt{p['id']:02d}_seed{seed}.png"
                 if not (cfg.skip_existing and file.exists()):
-                    generator = torch.Generator(device=self.device.type).manual_seed(seed)
+                    generator = torch.Generator(device=gen_device).manual_seed(seed)
                     image = pipe(
                         p["prompt"],
                         negative_prompt=settings.get("negative_prompt") or None,
